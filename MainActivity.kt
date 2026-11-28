@@ -2,6 +2,8 @@ package com.whirlpool.capture
 
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -25,8 +27,9 @@ class MainActivity : Activity() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; setPadding(pad, pad, pad, pad)
             addView(title); addView(url); addView(token)
-            addView(button("Save and upload now") { SongQueue.saveConfig(context, url.text.toString(), token.text.toString()); SongQueue.scheduleUpload(context); refresh() })
+            addView(button("Save and upload now") { SongQueue.saveConfig(context, url.text.toString(), token.text.toString()); SongQueue.scheduleUpload(context, force = true); refresh() })
             addView(button("Grant notification access") { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) })
+            addView(button("Allow local network access") { requestPermissions(arrayOf(lanPerm), 1) })
             addView(status)
         }
         val scroll = ScrollView(this).apply { clipToPadding = false; addView(layout) }
@@ -39,15 +42,28 @@ class MainActivity : Activity() {
             WindowInsetsCompat.CONSUMED
         }
         setContentView(scroll)
+        if (!lanAllowed()) requestPermissions(arrayOf(lanPerm), 1)
     }
 
     private val context get() = this
+
+    // Android 17+ blocks LAN connections (like our home server) unless this runtime permission is granted.
+    private val lanPerm = "android.permission.ACCESS_LOCAL_NETWORK"
+    private fun lanAllowed() =
+        Build.VERSION.SDK_INT < 37 || checkSelfPermission(lanPerm) == PackageManager.PERMISSION_GRANTED
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        SongQueue.scheduleUpload(this, force = true)
+        refresh()
+    }
 
     override fun onResume() { super.onResume(); refresh() }
 
     private fun refresh() {
         val enabled = NotificationManagerCompat.getEnabledListenerPackages(this).contains(packageName)
         status.text = "Notification access: ${if (enabled) "ON" else "OFF"}\n" +
+            "Local network access: ${if (lanAllowed()) "OK" else "NOT GRANTED"}\n" +
             "Queued songs: ${SongQueue.size(this)}\n" +
             "Last capture: ${SongQueue.lastCapture(this)}\n" +
             "Last upload: ${SongQueue.lastUpload(this)}\n\n" +

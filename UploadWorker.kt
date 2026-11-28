@@ -35,7 +35,7 @@ class UploadWorker(ctx: Context, params: WorkerParameters) : Worker(ctx, params)
                 else -> { SongQueue.setLastUpload(c, "HTTP $code $stamp"); Result.retry() }
             }
         } catch (e: IOException) {
-            SongQueue.setLastUpload(c, "Server unreachable, will retry")
+            SongQueue.setLastUpload(c, "Error: ${e.javaClass.simpleName} ${e.message?.take(80)} (will retry)")
             Result.retry()  // e.g. away from home; stays queued
         }
     }

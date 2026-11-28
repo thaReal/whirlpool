@@ -47,11 +47,11 @@ object SongQueue {
     fun sources(c: Context) = p(c).getString("sources", "") ?: ""
 
     /** Upload runs only on an unmetered (Wi-Fi) network; WorkManager waits and retries with backoff. */
-    fun scheduleUpload(c: Context) {
+    fun scheduleUpload(c: Context, force: Boolean = false) {
         val req = OneTimeWorkRequestBuilder<UploadWorker>()
             .setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.UNMETERED).build())
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
             .build()
-        WorkManager.getInstance(c).enqueueUniqueWork("upload", ExistingWorkPolicy.KEEP, req)
+        WorkManager.getInstance(c).enqueueUniqueWork("upload", if (force) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP, req)
     }
 }
