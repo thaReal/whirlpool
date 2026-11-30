@@ -1,0 +1,29 @@
+from downloader import safe_name, score
+
+
+def cand(title, channel, duration, views=1_000_000):
+    return {"title": title, "channel": channel, "duration": duration, "view_count": views, "id": "x"}
+
+
+def test_topic_channel_with_exact_length_scores_high():
+    assert score(cand("Dreams", "Fleetwood Mac - Topic", 257), "Fleetwood Mac", "Dreams", 257) >= 0.9
+
+
+def test_live_version_is_rejected():
+    assert score(cand("Dreams (Live 1980)", "Fleetwood Mac", 257), "Fleetwood Mac", "Dreams", 257) < 0.6
+
+
+def test_wrong_length_music_video_is_rejected():
+    assert score(cand("Fleetwood Mac - Dreams (Official Video)", "Fleetwood Mac", 300), "Fleetwood Mac", "Dreams", 257) < 0.6
+
+
+def test_song_with_live_in_its_own_title_is_not_penalized():
+    assert score(cand("Live Forever", "Oasis - Topic", 276), "Oasis", "Live Forever", 276) >= 0.9
+
+
+def test_unknown_length_weak_match_is_rejected():
+    assert score(cand("Dreams full album", "someuser", 3000, 500), "Fleetwood Mac", "Dreams", None) < 0.6
+
+
+def test_safe_name():
+    assert safe_name('AC/DC: "Back In Black"?') == "ACDC Back In Black"

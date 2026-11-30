@@ -1,30 +1,55 @@
 # Whirlpool (work in progress)
 
-Offline music library built from songs your Pixel identifies with Now Playing.
-This drop contains only the **capture** stage: an Android companion app and a Python receiver.
+Offline music library built from the songs your Pixel identifies with Now Playing.
+
+**Pipeline:** Android app captures songs -> `receiver.py` stores them in SQLite -> `downloader.py` finds the audio on YouTube and saves it locally.
+Still to come: scheduling, cloud sync, web dashboard.
+
+## Layout
+    receiver/   Python: receiver.py (API + database), downloader.py, tests
+    android/    Kotlin capture app source (see below)
+    receiver/data/   created at runtime (database, API token, audio); git-ignored
+
+## Prerequisites (Ubuntu)
+    sudo apt install python3-venv ffmpeg curl
+    curl -fsSL https://deno.land/install.sh | sh      # JavaScript runtime that yt-dlp needs for YouTube
+
+yt-dlp needs an external JavaScript runtime (Deno is the default it looks for) for reliable YouTube support, and ffmpeg to extract audio.
+Keep yt-dlp current, since YouTube changes often: `pip install -U "yt-dlp[default]"`.
 
 ## Receiver (Python 3.10+)
     cd receiver
-    python3 -m venv .venv 
+    python3 -m venv .venv
     source .venv/bin/activate
     pip install -r requirements.txt
     python receiver.py
 
-First run creates `data/whirlpool.db` and `data/token.txt` (the API token). Listens on `0.0.0.0:8787`
-(override with `WHIRLPOOL_HOST`, `WHIRLPOOL_PORT`, `WHIRLPOOL_DATA`). Restrict port 8787 to your LAN
-(e.g. `sudo ufw allow from 192.168.0.0/16 to any port 8787`). Check songs: `sqlite3 data/whirlpool.db 'select * from songs'`.
-Quick test:
+First run creates `data/whirlpool.db` and `data/token.txt` (the API token) in the directory you start it from.
+Listens on `0.0.0.0:8787` (override with `WHIRLPOOL_HOST`, `WHIRLPOOL_PORT`, `WHIRLPOOL_DATA`).
+Restrict port 8787 to your LAN with your firewall. Check songs: `sqlite3 data/whirlpool.db 'select * from songs'`.
+Quick test (run from the same directory as the server):
+
     curl -X POST localhost:8787/api/songs -H "Authorization: Bearer $(cat data/token.txt)" \
       -H 'Content-Type: application/json' -d '{"songs":[{"title":"Test","artist":"Tester"}]}'
+
+## Downloader
+Run from the same directory as the receiver, with the virtual environment active:
+
+    python downloader.py --dry-run          # search and score only; shows the top matches, changes nothing
+    python downloader.py                    # download pending songs (up to 25 per run)
+
+Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`.
+Audio goes to `data/audio/` (override with `WHIRLPOOL_AUDIO`) as tagged `.m4a` files.
+For each pending song it looks up the expected length (MusicBrainz, then iTunes), searches YouTube, and scores results on
+length match, title/channel match, source (YouTube "Topic" audio channels are preferred) and views. A song is accepted only above the
+confidence threshold; otherwise it stays pending and is retried (after 6 hours, up to 3 attempts), then marked `failed` with the reason in `last_error`.
+Tests: `pip install pytest && python -m pytest receiver`.
 
 ## Android app (Kotlin)
 1. Android Studio -> New Project -> Empty Views Activity, package `com.whirlpool.capture`, min SDK 26.
 2. Replace the manifest and add the four `.kt` files from `android/app/src/main/...`.
 3. In `app/build.gradle(.kts)` add: `implementation("androidx.work:work-runtime-ktx:2.9.1")` and `implementation("androidx.core:core-ktx:1.13.1")`.
 4. Install on the Pixel. If notification access is greyed out: Settings > Apps > Whirlpool Capture > menu (three dots) > **Allow restricted settings**, then grant access from the app.
-5. Enter `http://<ubuntu-lan-ip>:8787` and the token, tap Save. Uploads only happen on Wi-Fi; songs queue until the server is reachable.
-
-## Verifying capture (important)
-The Now Playing notification's package, channel and text format are unverified guesses. After a few songs are
-identified, the app's main screen shows the last capture, or lists the package/channel names it saw instead. Send those back
-and the matching rules can be fixed.
+5. On Android 17, allow **Local network access** (Nearby devices) when prompted, otherwise the app cannot reach a server on your home network.
+6. Enter `http://<server-lan-ip>:8787` and the token, tap Save. Uploads only happen on Wi-Fi; songs queue until the server is reachable.
+   The main screen shows the last capture, last upload result and any other notification sources seen.

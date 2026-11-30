@@ -1,0 +1,270 @@
+#!/usr/bin/env python3
+"""Whirlpool downloader.
+
+Finds songs in the database with no local audio, picks the best-matching YouTube result
+(duration, title/channel match, source, popularity) and downloads the audio with yt-dlp.
+
+Usage: python downloader.py [--limit N] [--song-id ID] [--dry-run] [--retry-failed] [--min-confidence 0.6]
+Needs: ffmpeg on PATH, and a JavaScript runtime (Deno) for yt-dlp's YouTube support.
+"""
+import argparse
+import logging
+import math
+import os
+import re
+import shutil
+import sqlite3
+import statistics
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import requests
+import yt_dlp
+from mutagen.mp4 import MP4
+
+DATA_DIR = Path(os.environ.get("WHIRLPOOL_DATA", "data"))
+DB_PATH = DATA_DIR / "whirlpool.db"
+AUDIO_DIR = Path(os.environ.get("WHIRLPOOL_AUDIO", DATA_DIR / "audio"))
+MAX_ATTEMPTS = 3            # after this many failures a song is marked 'failed'
+RETRY_DELAY_S = 6 * 3600    # minimum wait between attempts for the same song
+USER_AGENT = "Whirlpool/0.1 (personal music library)"
+# Words that usually mean "not the studio version" (ignored if they are part of the song's own title)
+BAD_WORDS = ("live", "cover", "remix", "karaoke", "instrumental", "slowed", "reverb", "sped up",
+             "nightcore", "8d", "tribute", "reaction", "acoustic", "mashup")
+
+NEW_COLUMNS = {
+    "expected_duration": "INTEGER", "video_id": "TEXT", "confidence": "REAL",
+    "attempts": "INTEGER NOT NULL DEFAULT 0", "last_attempt": "INTEGER",
+    "last_error": "TEXT", "downloaded_at": "INTEGER",
+}
+log = logging.getLogger("whirlpool.downloader")
+
+
+class NoMatch(Exception):
+    pass
+
+
+def norm(s: str) -> str:
+    return re.sub(r"[^\w\s]", "", re.sub(r"\s+", " ", s.lower())).strip()
+
+
+def tokens(s: str) -> set:
+    return set(norm(s).split())
+
+
+def safe_name(s: str) -> str:
+    return re.sub(r'[\\/:*?"<>|]', "", s).strip()[:80]
+
+
+# ---------- database ----------
+def connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    have = {r["name"] for r in conn.execute("PRAGMA table_info(songs)")}
+    if not have:
+        sys.exit(f"No songs table in {DB_PATH}: run receiver.py once first (same working directory).")
+    for col, decl in NEW_COLUMNS.items():
+        if col not in have:
+            conn.execute(f"ALTER TABLE songs ADD COLUMN {col} {decl}")
+    conn.commit()
+    return conn
+
+
+def verify_files(conn: sqlite3.Connection) -> None:
+    """If a 'downloaded' song's file has gone missing, queue it again."""
+    for r in conn.execute("SELECT id, local_path FROM songs WHERE status='downloaded'").fetchall():
+        if not r["local_path"] or not (AUDIO_DIR / r["local_path"]).exists():
+            log.warning("song %s: file missing, re-queueing", r["id"])
+            conn.execute("UPDATE songs SET status='pending', local_path=NULL, attempts=0, last_attempt=NULL WHERE id=?", (r["id"],))
+    conn.commit()
+
+
+# ---------- expected length ----------
+def _get(url: str, **params) -> dict:
+    r = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=15)
+    r.raise_for_status()
+    return r.json()
+
+
+def lookup_duration(artist: str, title: str):
+    """Expected length in seconds: MusicBrainz first, iTunes as fallback. None if unknown."""
+    try:
+        time.sleep(1.1)  # MusicBrainz asks for at most 1 request/second
+        q = f'recording:"{title.replace(chr(34), "")}" AND artist:"{artist.replace(chr(34), "")}"'
+        data = _get("https://musicbrainz.org/ws/2/recording/", query=q, fmt="json", limit=10)
+        lengths = [r["length"] / 1000 for r in data.get("recordings", []) if r.get("score", 0) >= 90 and r.get("length")]
+        if lengths:
+            return round(statistics.median(lengths))
+    except (requests.RequestException, ValueError) as e:
+        log.warning("MusicBrainz lookup failed: %s", e)
+    try:
+        data = _get("https://itunes.apple.com/search", term=f"{artist} {title}", media="music", entity="song", limit=5)
+        lengths = [r["trackTimeMillis"] / 1000 for r in data.get("results", [])
+                   if r.get("trackTimeMillis") and norm(r.get("trackName", "")) == norm(title)]
+        if lengths:
+            return round(statistics.median(lengths))
+    except (requests.RequestException, ValueError) as e:
+        log.warning("iTunes lookup failed: %s", e)
+    return None
+
+
+# ---------- search + scoring ----------
+def search_youtube(artist: str, title: str, per_query: int = 8) -> list:
+    seen, results = set(), []
+    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    with yt_dlp.YoutubeDL(opts) as ydl:
+        for q in (f"{artist} - {title}", f"{artist} {title} audio"):
+            try:
+                info = ydl.extract_info(f"ytsearch{per_query}:{q}", download=False)
+            except yt_dlp.utils.DownloadError as e:
+                log.warning("search failed for %r: %s", q, e)
+                continue
+            for e in info.get("entries") or []:
+                if e and e.get("id") and e["id"] not in seen:
+                    seen.add(e["id"])
+                    results.append(e)
+    return results
+
+
+def score(c: dict, artist: str, title: str, expected) -> float:
+    """Confidence 0..1 that candidate c is the studio audio of this song."""
+    vtitle = norm(c.get("title") or "")
+    chan = norm(c.get("channel") or c.get("uploader") or "")
+    dur = c.get("duration")
+    if expected and dur:
+        diff = abs(dur - expected)
+        d = 1.0 if diff <= 3 else max(0.0, 1 - (diff - 3) / 17)   # 0 once 20s off
+    elif dur:
+        d = 0.4 if 90 <= dur <= 600 else 0.0                        # expected length unknown: weak sanity check
+    else:
+        d = 0.0
+    t_tok, a_tok = tokens(title), tokens(artist)
+    vt, ct = tokens(vtitle), tokens(chan)
+    text = 0.6 * (len(t_tok & vt) / len(t_tok) if t_tok else 0) + 0.4 * (len(a_tok & (vt | ct)) / len(a_tok) if a_tok else 0)
+    if chan.endswith("topic"):
+        src = 1.0                                                   # YouTube's auto-generated audio-only artist channels
+    elif "vevo" in chan or (a_tok and a_tok <= ct):
+        src = 0.6
+    elif "official audio" in vtitle:
+        src = 0.4
+    else:
+        src = 0.0
+    pop = min(1.0, math.log10((c.get("view_count") or 0) + 1) / 8)  # ~100M views = 1.0
+    total = 0.45 * d + 0.25 * text + 0.15 * src + 0.15 * pop
+    own = norm(title)
+    if any(re.search(rf"\b{re.escape(w)}\b", vtitle) and not re.search(rf"\b{re.escape(w)}\b", own) for w in BAD_WORDS):
+        total *= 0.5
+    return total
+
+
+def describe(s: float, c: dict) -> str:
+    return (f"{s:.2f}  {(c.get('title') or '')[:55]!r} | {c.get('channel') or c.get('uploader')} | "
+            f"{c.get('duration')}s | {c.get('view_count')} views | {c['id']}")
+
+
+# ---------- download ----------
+def tag_file(path: Path, artist: str, title: str) -> None:
+    f = MP4(path)
+    if f.tags is None:
+        f.add_tags()
+    f["\xa9nam"], f["\xa9ART"] = [title], [artist]
+    f.save()
+
+
+def download_audio(video_id: str, artist: str, title: str) -> Path:
+    AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=AUDIO_DIR) as tmp:
+        opts = {
+            "format": "bestaudio[ext=m4a]/bestaudio/best", "outtmpl": f"{tmp}/%(id)s.%(ext)s",
+            "noplaylist": True, "quiet": True, "no_warnings": True, "retries": 3,
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
+        }
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
+        produced = Path(tmp) / f"{video_id}.m4a"
+        if not produced.exists():
+            raise RuntimeError("yt-dlp produced no .m4a file (is ffmpeg installed?)")
+        tag_file(produced, artist, title)
+        dest = AUDIO_DIR / f"{safe_name(artist)} - {safe_name(title)}.m4a"
+        if dest.exists():
+            dest = dest.with_name(f"{dest.stem} [{video_id}].m4a")
+        shutil.move(str(produced), dest)
+    return dest
+
+
+# ---------- pipeline ----------
+def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
+    artist, title = row["artist"], row["title"]
+    expected = row["expected_duration"]
+    log.info("[%s] %s - %s", row["id"], artist, title)
+    try:
+        expected = expected or lookup_duration(artist, title)
+        log.info("   expected length: %s", f"{expected}s" if expected else "unknown")
+        ranked = sorted(((score(c, artist, title, expected), c) for c in search_youtube(artist, title)),
+                        key=lambda x: x[0], reverse=True)
+        for s, c in ranked[:3]:
+            log.info("   %s", describe(s, c))
+        if not ranked or ranked[0][0] < args.min_confidence:
+            raise NoMatch(f"no confident match (best {ranked[0][0]:.2f})" if ranked else "search returned no results")
+        best_score, best = ranked[0]
+        if args.dry_run:
+            log.info("   dry run: would download %s", best["id"])
+            return True
+        path = download_audio(best["id"], artist, title)
+        now = int(time.time())
+        conn.execute(
+            "UPDATE songs SET status='downloaded', local_path=?, video_id=?, confidence=?, "
+            "expected_duration=COALESCE(?, expected_duration), attempts=attempts+1, last_attempt=?, "
+            "last_error=NULL, downloaded_at=? WHERE id=?",
+            (str(path.relative_to(AUDIO_DIR)), best["id"], best_score, expected, now, now, row["id"]))
+        conn.commit()
+        log.info("   saved %s", path.name)
+        return True
+    except Exception as e:  # noqa: BLE001 - any failure is recorded and the run continues
+        log.error("   failed: %s", e)
+        if not args.dry_run:
+            attempts = row["attempts"] + 1
+            conn.execute(
+                "UPDATE songs SET status=?, attempts=?, last_attempt=?, last_error=?, "
+                "expected_duration=COALESCE(?, expected_duration) WHERE id=?",
+                ("failed" if attempts >= MAX_ATTEMPTS else "pending", attempts, int(time.time()), str(e)[:300], expected, row["id"]))
+            conn.commit()
+        return False
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--limit", type=int, default=25, help="max songs per run (default 25)")
+    ap.add_argument("--song-id", type=int, help="process one song id, ignoring status and retry delay")
+    ap.add_argument("--dry-run", action="store_true", help="search and score only; download nothing, change nothing")
+    ap.add_argument("--retry-failed", action="store_true", help="re-queue songs marked 'failed'")
+    ap.add_argument("--min-confidence", type=float, default=0.6, help="minimum match score to accept (default 0.6)")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+
+    conn = connect()
+    if not args.dry_run:
+        if args.retry_failed:
+            conn.execute("UPDATE songs SET status='pending', attempts=0, last_attempt=NULL WHERE status='failed'")
+            conn.commit()
+        verify_files(conn)
+    if args.song_id:
+        rows = conn.execute("SELECT * FROM songs WHERE id=?", (args.song_id,)).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM songs WHERE status='pending' AND (last_attempt IS NULL OR last_attempt < ?) "
+            "ORDER BY first_seen LIMIT ?", (int(time.time()) - RETRY_DELAY_S, args.limit)).fetchall()
+    log.info("%d song(s) to process", len(rows))
+    results = []
+    for i, row in enumerate(rows):
+        results.append(process(conn, row, args))
+        if i < len(rows) - 1:
+            time.sleep(2)  # be polite to the services we query
+    log.info("done: %d ok, %d failed", sum(results), len(results) - sum(results))
+    return 0 if all(results) else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
