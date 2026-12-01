@@ -32,6 +32,10 @@ Quick test (run from the same directory as the server):
     curl -X POST localhost:8787/api/songs -H "Authorization: Bearer $(cat data/token.txt)" \
       -H 'Content-Type: application/json' -d '{"songs":[{"title":"Test","artist":"Tester"}]}'
 
+This adds a fake song to the database. Delete it afterwards, otherwise the downloader will try (and fail) to find it:
+
+    sqlite3 data/whirlpool.db "DELETE FROM songs WHERE artist='Tester' AND title='Test';"
+
 ## Downloader
 Run from the same directory as the receiver, with the virtual environment active:
 
