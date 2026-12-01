@@ -42,7 +42,12 @@ Run from the same directory as the receiver, with the virtual environment active
     python downloader.py --dry-run          # search and score only; shows the top matches, changes nothing
     python downloader.py                    # download pending songs (up to 25 per run)
 
-Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`.
+Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`, `--log-file PATH`, `--verbose`, `--force-ipv4` (try it if downloads time out).
+
+**Logs and troubleshooting:** every run is also written to `data/downloader.log` (rotated automatically), including yt-dlp's own warnings and errors.
+`--verbose` adds yt-dlp's full debug output; use it, and share the log file, when reporting a problem. A song's most recent failure reason is
+stored in the database: `sqlite3 data/whirlpool.db "select id, artist, title, status, attempts, last_error from songs"`.
+A failed song waits 6 hours before its next attempt; retry one immediately with `--song-id ID`.
 Audio goes to `data/audio/` (override with `WHIRLPOOL_AUDIO`) as tagged `.m4a` files.
 For each pending song it looks up the expected length (MusicBrainz, then iTunes), searches YouTube, and scores results on
 length match, title/channel match, source (YouTube "Topic" audio channels are preferred) and views. A song is accepted only above the

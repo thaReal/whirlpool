@@ -5,6 +5,7 @@ Finds songs in the database with no local audio, picks the best-matching YouTube
 (duration, title/channel match, source, popularity) and downloads the audio with yt-dlp.
 
 Usage: python downloader.py [--limit N] [--song-id ID] [--dry-run] [--retry-failed] [--min-confidence 0.6]
+       [--log-file PATH] [--verbose] [--force-ipv4]
 Needs: ffmpeg on PATH, and a JavaScript runtime (Deno) for yt-dlp's YouTube support.
 """
 import argparse
@@ -18,6 +19,7 @@ import statistics
 import sys
 import tempfile
 import time
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 import requests
@@ -29,7 +31,8 @@ DB_PATH = DATA_DIR / "whirlpool.db"
 AUDIO_DIR = Path(os.environ.get("WHIRLPOOL_AUDIO", DATA_DIR / "audio"))
 MAX_ATTEMPTS = 3            # after this many failures a song is marked 'failed'
 RETRY_DELAY_S = 6 * 3600    # minimum wait between attempts for the same song
-USER_AGENT = "Whirlpool/0.1 (personal music library)"
+# MusicBrainz asks clients to identify themselves with contact info; override with WHIRLPOOL_CONTACT
+USER_AGENT = "Whirlpool/0.1 ( " + os.environ.get("WHIRLPOOL_CONTACT", "https://github.com/thaReal/whirlpool") + " )"
 # Words that usually mean "not the studio version" (ignored if they are part of the song's own title)
 BAD_WORDS = ("live", "cover", "remix", "karaoke", "instrumental", "slowed", "reverb", "sped up",
              "nightcore", "8d", "tribute", "reaction", "acoustic", "mashup")
@@ -58,6 +61,52 @@ def safe_name(s: str) -> str:
     return re.sub(r'[\\/:*?"<>|]', "", s).strip()[:80]
 
 
+# ---------- logging ----------
+VERBOSE = False
+FORCE_IPV4 = False
+
+
+class YtdlpLogger:
+    """Routes yt-dlp's own messages into our log so its real errors end up in the log file."""
+    _log = logging.getLogger("whirlpool.yt-dlp")
+
+    def debug(self, msg):
+        self._log.debug(msg)
+
+    def info(self, msg):
+        self._log.info(msg)
+
+    def warning(self, msg):
+        self._log.warning(msg)
+
+    def error(self, msg):
+        self._log.error(msg)
+
+
+def ydl_opts(**extra) -> dict:
+    opts = {"quiet": True, "no_warnings": False, "noprogress": True, "logger": YtdlpLogger(), "verbose": VERBOSE,
+            "socket_timeout": 60}
+    if FORCE_IPV4:
+        opts["source_address"] = "0.0.0.0"  # bind to IPv4 only (works around broken IPv6 routes)
+    return {**opts, **extra}
+
+
+def setup_logging(log_file: Path, verbose: bool) -> None:
+    """Console shows INFO (DEBUG with --verbose); the rotating log file always keeps DEBUG detail."""
+    log_file.parent.mkdir(parents=True, exist_ok=True)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s")
+    console = logging.StreamHandler()
+    console.setLevel(logging.DEBUG if verbose else logging.INFO)
+    to_file = RotatingFileHandler(log_file, maxBytes=1_000_000, backupCount=3, encoding="utf-8")
+    to_file.setLevel(logging.DEBUG)
+    root = logging.getLogger()
+    root.setLevel(logging.DEBUG)
+    for h in (console, to_file):
+        h.setFormatter(fmt)
+        root.addHandler(h)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+
+
 # ---------- database ----------
 def connect() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, timeout=30)
@@ -83,9 +132,14 @@ def verify_files(conn: sqlite3.Connection) -> None:
 
 # ---------- expected length ----------
 def _get(url: str, **params) -> dict:
-    r = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=15)
-    r.raise_for_status()
-    return r.json()
+    for attempt in range(3):
+        r = requests.get(url, params=params, headers={"User-Agent": USER_AGENT}, timeout=15)
+        if r.status_code in (429, 503) and attempt < 2:  # busy or rate limited: wait and retry
+            log.info("   %s answered %s, retrying", url.split("/")[2], r.status_code)
+            time.sleep(2 * (attempt + 1))
+            continue
+        r.raise_for_status()
+        return r.json()
 
 
 def lookup_duration(artist: str, title: str):
@@ -96,6 +150,7 @@ def lookup_duration(artist: str, title: str):
         data = _get("https://musicbrainz.org/ws/2/recording/", query=q, fmt="json", limit=10)
         lengths = [r["length"] / 1000 for r in data.get("recordings", []) if r.get("score", 0) >= 90 and r.get("length")]
         if lengths:
+            log.info("   length from MusicBrainz")
             return round(statistics.median(lengths))
     except (requests.RequestException, ValueError) as e:
         log.warning("MusicBrainz lookup failed: %s", e)
@@ -104,6 +159,7 @@ def lookup_duration(artist: str, title: str):
         lengths = [r["trackTimeMillis"] / 1000 for r in data.get("results", [])
                    if r.get("trackTimeMillis") and norm(r.get("trackName", "")) == norm(title)]
         if lengths:
+            log.info("   length from iTunes")
             return round(statistics.median(lengths))
     except (requests.RequestException, ValueError) as e:
         log.warning("iTunes lookup failed: %s", e)
@@ -113,7 +169,7 @@ def lookup_duration(artist: str, title: str):
 # ---------- search + scoring ----------
 def search_youtube(artist: str, title: str, per_query: int = 8) -> list:
     seen, results = set(), []
-    opts = {"quiet": True, "no_warnings": True, "extract_flat": True, "skip_download": True}
+    opts = ydl_opts(extract_flat=True, skip_download=True)
     with yt_dlp.YoutubeDL(opts) as ydl:
         for q in (f"{artist} - {title}", f"{artist} {title} audio"):
             try:
@@ -165,6 +221,22 @@ def describe(s: float, c: dict) -> str:
 
 
 # ---------- download ----------
+def progress_hook():
+    """Logs download progress at 25% steps, so a stalled download shows where it stopped."""
+    last = {"bucket": -1}
+
+    def hook(d):
+        total = d.get("total_bytes") or d.get("total_bytes_estimate")
+        if d["status"] == "downloading" and total:
+            pct = int(d["downloaded_bytes"] * 100 / total)
+            if pct // 25 != last["bucket"]:
+                last["bucket"] = pct // 25
+                log.info("   downloading... %d%%", pct)
+        elif d["status"] == "finished":
+            log.info("   download finished, converting")
+    return hook
+
+
 def tag_file(path: Path, artist: str, title: str) -> None:
     f = MP4(path)
     if f.tags is None:
@@ -176,11 +248,11 @@ def tag_file(path: Path, artist: str, title: str) -> None:
 def download_audio(video_id: str, artist: str, title: str) -> Path:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=AUDIO_DIR) as tmp:
-        opts = {
-            "format": "bestaudio[ext=m4a]/bestaudio/best", "outtmpl": f"{tmp}/%(id)s.%(ext)s",
-            "noplaylist": True, "quiet": True, "no_warnings": True, "retries": 3,
-            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
-        }
+        opts = ydl_opts(
+            format="bestaudio[ext=m4a]/bestaudio/best", outtmpl=f"{tmp}/%(id)s.%(ext)s",
+            noplaylist=True, retries=5, progress_hooks=[progress_hook()],
+            postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
+        )
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([f"https://www.youtube.com/watch?v={video_id}"])
         produced = Path(tmp) / f"{video_id}.m4a"
@@ -223,13 +295,15 @@ def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
         log.info("   saved %s", path.name)
         return True
     except Exception as e:  # noqa: BLE001 - any failure is recorded and the run continues
-        log.error("   failed: %s", e)
+        reason = " ".join(str(e).split())  # one line: yt-dlp messages can contain carriage returns
+        log.error("   failed: %s", reason)
+        log.debug("traceback", exc_info=True)
         if not args.dry_run:
             attempts = row["attempts"] + 1
             conn.execute(
                 "UPDATE songs SET status=?, attempts=?, last_attempt=?, last_error=?, "
                 "expected_duration=COALESCE(?, expected_duration) WHERE id=?",
-                ("failed" if attempts >= MAX_ATTEMPTS else "pending", attempts, int(time.time()), str(e)[:300], expected, row["id"]))
+                ("failed" if attempts >= MAX_ATTEMPTS else "pending", attempts, int(time.time()), reason[:300], expected, row["id"]))
             conn.commit()
         return False
 
@@ -241,8 +315,14 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="search and score only; download nothing, change nothing")
     ap.add_argument("--retry-failed", action="store_true", help="re-queue songs marked 'failed'")
     ap.add_argument("--min-confidence", type=float, default=0.6, help="minimum match score to accept (default 0.6)")
+    ap.add_argument("--log-file", type=Path, default=DATA_DIR / "downloader.log", help="log file (default data/downloader.log)")
+    ap.add_argument("--verbose", action="store_true", help="also show yt-dlp's debug output (useful when reporting problems)")
+    ap.add_argument("--force-ipv4", action="store_true", help="use IPv4 only (try this if downloads time out)")
     args = ap.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    global VERBOSE, FORCE_IPV4
+    VERBOSE, FORCE_IPV4 = args.verbose, args.force_ipv4
+    setup_logging(args.log_file, args.verbose)
+    log.info("yt-dlp version %s", yt_dlp.version.__version__)
 
     conn = connect()
     if not args.dry_run:
