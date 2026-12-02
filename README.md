@@ -45,7 +45,7 @@ Run from the same directory as the receiver, with the virtual environment active
 Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`, `--log-file PATH`, `--verbose`, `--force-ipv4` (try it if downloads time out),
 `--redo ID` (deletes that song's audio and downloads a *different* video for it; use it when the wrong version was picked).
 
-**Logs and troubleshooting:** every run is also written to `data/downloader.log` (rotated automatically), including yt-dlp's own warnings and errors.
+**Logs and troubleshooting:** every run is also written to `data/downloader.log` (rotated automatically), including yt-dlp's own warnings and errors. Each song ends with a result line showing how long it took, followed by a separator line.
 `--verbose` adds yt-dlp's full debug output; use it, and share the log file, when reporting a problem. A song's most recent failure reason is
 stored in the database: `sqlite3 data/whirlpool.db "select id, artist, title, status, attempts, last_error from songs"`.
 A failed song waits 6 hours before its next attempt; retry one immediately with `--song-id ID`.

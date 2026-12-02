@@ -73,3 +73,9 @@ def test_artist_names_and_credit_stripping():
     assert downloader.artist_names("Kendrick Lamar & SZA") == ["kendrick lamar", "sza"]
     assert downloader.strip_credit("luther (with SZA)") == "luther"
     assert downloader.strip_credit("Heads Will Roll (A-Trak Remix)") != "heads will roll"
+
+
+def test_fmt_duration():
+    assert downloader.fmt_duration(45) == "45s"
+    assert downloader.fmt_duration(332) == "5m 32s"
+    assert downloader.fmt_duration(3725) == "1h 2m 5s"

@@ -347,7 +347,22 @@ def download_audio(video_id: str, artist: str, title: str) -> Path:
 
 
 # ---------- pipeline ----------
+def fmt_duration(seconds: float) -> str:
+    m, sec = divmod(int(round(seconds)), 60)
+    h, m = divmod(m, 60)
+    return f"{h}h {m}m {sec}s" if h else f"{m}m {sec}s" if m else f"{sec}s"
+
+
 def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
+    """Handle one song and end its log section with the result, the elapsed time and a separator line."""
+    started = time.monotonic()
+    ok = _process(conn, row, args)
+    log.info("   result: %s in %s", "OK" if ok else "FAILED", fmt_duration(time.monotonic() - started))
+    log.info("-" * 72)
+    return ok
+
+
+def _process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
     artist, title = row["artist"], row["title"]
     log.info("[%s] %s - %s", row["id"], artist, title)
     known = parse_lengths(row["expected_durations"] or "")
@@ -464,12 +479,13 @@ def main() -> int:
             "SELECT * FROM songs WHERE status='pending' AND (last_attempt IS NULL OR last_attempt < ?) "
             "ORDER BY first_seen LIMIT ?", (int(time.time()) - RETRY_DELAY_S, args.limit)).fetchall()
     log.info("%d song(s) to process", len(rows))
+    run_started = time.monotonic()
     results = []
     for i, row in enumerate(rows):
         results.append(process(conn, row, args))
         if i < len(rows) - 1:
             time.sleep(2)  # be polite to the services we query
-    log.info("done: %d ok, %d failed", sum(results), len(results) - sum(results))
+    log.info("done: %d ok, %d failed in %s", sum(results), len(results) - sum(results), fmt_duration(time.monotonic() - run_started))
     return 0 if all(results) else 1
 
 
