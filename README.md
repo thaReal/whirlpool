@@ -48,6 +48,7 @@ Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`, 
 `--verbose` adds yt-dlp's full debug output; use it, and share the log file, when reporting a problem. A song's most recent failure reason is
 stored in the database: `sqlite3 data/whirlpool.db "select id, artist, title, status, attempts, last_error from songs"`.
 A failed song waits 6 hours before its next attempt; retry one immediately with `--song-id ID`.
+Slow or throttled downloads (under about 50 KB/s) are dropped and restarted on a fresh connection, and a single download is abandoned after 10 minutes and retried on a later run.
 Audio goes to `data/audio/` (override with `WHIRLPOOL_AUDIO`) as tagged `.m4a` files.
 For each pending song it looks up the expected length (MusicBrainz, then iTunes), searches YouTube, and scores results on
 length match, title/channel match, source (YouTube "Topic" audio channels are preferred) and views. A song is accepted only above the

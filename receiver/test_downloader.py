@@ -1,3 +1,6 @@
+import pytest
+
+import downloader
 from downloader import safe_name, score
 
 
@@ -27,3 +30,10 @@ def test_unknown_length_weak_match_is_rejected():
 
 def test_safe_name():
     assert safe_name('AC/DC: "Back In Black"?') == "ACDC Back In Black"
+
+
+def test_download_watchdog_gives_up(monkeypatch):
+    monkeypatch.setattr(downloader, "MAX_DOWNLOAD_S", -1)
+    hook = downloader.progress_hook()
+    with pytest.raises(RuntimeError):
+        hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 100})

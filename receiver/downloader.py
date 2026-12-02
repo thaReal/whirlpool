@@ -31,6 +31,8 @@ DB_PATH = DATA_DIR / "whirlpool.db"
 AUDIO_DIR = Path(os.environ.get("WHIRLPOOL_AUDIO", DATA_DIR / "audio"))
 MAX_ATTEMPTS = 3            # after this many failures a song is marked 'failed'
 RETRY_DELAY_S = 6 * 3600    # minimum wait between attempts for the same song
+MAX_DOWNLOAD_S = 600        # give up on a single download after this long (it is retried on a later run)
+THROTTLE_MIN_BPS = 50_000   # below this speed yt-dlp drops the connection and re-extracts (YouTube throttling)
 # MusicBrainz asks clients to identify themselves with contact info; override with WHIRLPOOL_CONTACT
 USER_AGENT = "Whirlpool/0.1 ( " + os.environ.get("WHIRLPOOL_CONTACT", "https://github.com/thaReal/whirlpool") + " )"
 # Words that usually mean "not the studio version" (ignored if they are part of the song's own title)
@@ -85,7 +87,7 @@ class YtdlpLogger:
 
 def ydl_opts(**extra) -> dict:
     opts = {"quiet": True, "no_warnings": False, "noprogress": True, "logger": YtdlpLogger(), "verbose": VERBOSE,
-            "socket_timeout": 60}
+            "socket_timeout": 20}
     if FORCE_IPV4:
         opts["source_address"] = "0.0.0.0"  # bind to IPv4 only (works around broken IPv6 routes)
     return {**opts, **extra}
@@ -224,8 +226,11 @@ def describe(s: float, c: dict) -> str:
 def progress_hook():
     """Logs download progress at 25% steps, so a stalled download shows where it stopped."""
     last = {"bucket": -1}
+    started = time.monotonic()
 
     def hook(d):
+        if d["status"] == "downloading" and time.monotonic() - started > MAX_DOWNLOAD_S:
+            raise RuntimeError(f"download still running after {MAX_DOWNLOAD_S}s, giving up")
         total = d.get("total_bytes") or d.get("total_bytes_estimate")
         if d["status"] == "downloading" and total:
             pct = int(d["downloaded_bytes"] * 100 / total)
@@ -250,7 +255,7 @@ def download_audio(video_id: str, artist: str, title: str) -> Path:
     with tempfile.TemporaryDirectory(dir=AUDIO_DIR) as tmp:
         opts = ydl_opts(
             format="bestaudio[ext=m4a]/bestaudio/best", outtmpl=f"{tmp}/%(id)s.%(ext)s",
-            noplaylist=True, retries=5, progress_hooks=[progress_hook()],
+            noplaylist=True, retries=5, throttledratelimit=THROTTLE_MIN_BPS, progress_hooks=[progress_hook()],
             postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
         )
         with yt_dlp.YoutubeDL(opts) as ydl:
