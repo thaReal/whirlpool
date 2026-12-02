@@ -44,9 +44,29 @@ def test_collaboration_and_alternate_length_still_match():
     assert score(c, "Kendrick Lamar & SZA", "luther", [147, 177]) >= 0.8
 
 
-def test_plausible_lengths_drops_outliers_but_keeps_real_alternates():
-    assert downloader.plausible_lengths([147, 177, 178, 178, 179]) == [178]
-    assert downloader.plausible_lengths([147, 147, 177, 178]) == [147, 178]
+def test_length_clusters_weight_agreement():
+    assert downloader.length_clusters([82, 132, 147, 178, 311], [178, 178]) == [(82, 1), (132, 1), (147, 1), (178, 3), (311, 1)]
+
+
+def test_lengths_roundtrip_and_old_format_is_ignored():
+    clusters = [(178, 3), (311, 1)]
+    assert downloader.parse_lengths(downloader.format_lengths(clusters)) == clusters
+    assert downloader.parse_lengths("82,132,178") == []
+
+
+def test_music_video_length_loses_to_audio_when_sources_agree():
+    lengths = [(82, 1), (132, 1), (147, 1), (178, 3), (311, 1)]
+    video = cand("Kendrick Lamar, SZA - luther", "Kendrick Lamar", 312, 70_745_408)
+    audio = cand("Kendrick Lamar - luther (Official Audio)", "Kendrick Lamar", 178, 187_788_332)
+    assert score(audio, "Kendrick Lamar & SZA", "luther", lengths) > score(video, "Kendrick Lamar & SZA", "luther", lengths) + 0.05
+
+
+def test_second_downloader_run_is_refused(monkeypatch, tmp_path):
+    monkeypatch.setattr(downloader, "DATA_DIR", tmp_path)
+    first = downloader.acquire_lock()
+    with pytest.raises(SystemExit):
+        downloader.acquire_lock()
+    first.close()
 
 
 def test_artist_names_and_credit_stripping():

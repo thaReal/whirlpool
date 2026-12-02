@@ -5,10 +5,11 @@ Finds songs in the database with no local audio, picks the best-matching YouTube
 (duration, title/channel match, source, popularity) and downloads the audio with yt-dlp.
 
 Usage: python downloader.py [--limit N] [--song-id ID] [--dry-run] [--retry-failed] [--min-confidence 0.6]
-       [--log-file PATH] [--verbose] [--force-ipv4]
+       [--log-file PATH] [--verbose] [--force-ipv4] [--redo ID]
 Needs: ffmpeg on PATH, and a JavaScript runtime (Deno) for yt-dlp's YouTube support.
 """
 import argparse
+import fcntl
 import logging
 import math
 import os
@@ -41,7 +42,7 @@ BAD_WORDS = ("live", "cover", "remix", "karaoke", "instrumental", "slowed", "rev
              "nightcore", "8d", "tribute", "reaction", "acoustic", "mashup")
 
 NEW_COLUMNS = {
-    "expected_duration": "INTEGER", "expected_durations": "TEXT", "video_id": "TEXT", "confidence": "REAL",
+    "expected_duration": "INTEGER", "expected_durations": "TEXT", "rejected_ids": "TEXT", "video_id": "TEXT", "confidence": "REAL",
     "attempts": "INTEGER NOT NULL DEFAULT 0", "last_attempt": "INTEGER",
     "last_error": "TEXT", "downloaded_at": "INTEGER",
 }
@@ -83,7 +84,8 @@ class YtdlpLogger:
         self._log.warning(msg)
 
     def error(self, msg):
-        self._log.error(msg)
+        if msg and msg.strip():  # yt-dlp emits empty ERROR lines when it re-extracts; skip that noise
+            self._log.error(msg)
 
 
 def ydl_opts(**extra) -> dict:
@@ -150,20 +152,29 @@ def strip_credit(s: str) -> str:
     return norm(re.sub(r"\s*[\(\[](?:feat|ft|with|featuring)\b[^\)\]]*[\)\]]", "", s, flags=re.I))
 
 
-def plausible_lengths(values: list) -> list:
-    """Group lengths within 3s of each other; keep the common groups, drop one-off outliers."""
+def length_clusters(mb: list, it: list) -> list:
+    """Group lengths within 3s of each other -> [(seconds, support)], where support is how many
+    MusicBrainz/iTunes entries agree. Lengths several sources agree on are trusted more."""
     clusters, cur = [], []
-    for v in sorted(values):
+    for v in sorted(mb + it):
         if cur and v - cur[-1] > 3:
             clusters.append(cur)
             cur = []
         cur.append(v)
     if cur:
         clusters.append(cur)
-    if not clusters:
-        return []
-    top = max(len(c) for c in clusters)
-    return [round(statistics.median(c)) for c in clusters if len(c) >= 0.4 * top]
+    return [(round(statistics.median(c)), len(c)) for c in clusters]
+
+
+def format_lengths(clusters: list) -> str:
+    return ",".join(f"{sec}:{n}" for sec, n in clusters)
+
+
+def parse_lengths(text: str) -> list:
+    try:
+        return [(int(a), int(b)) for a, b in (part.split(":") for part in text.split(",") if part)]
+    except ValueError:
+        return []  # empty, or the older unweighted format: look the lengths up again
 
 
 def _musicbrainz_lengths(artist: str, title: str) -> list:
@@ -194,8 +205,8 @@ def lookup_durations(artist: str, title: str) -> list:
     with ThreadPoolExecutor(max_workers=2) as ex:
         f_mb, f_it = ex.submit(_musicbrainz_lengths, artist, title), ex.submit(_itunes_lengths, artist, title)
         mb, it = f_mb.result(), f_it.result()
-    lengths = sorted(set(plausible_lengths(mb) + it))
-    log.info("   expected lengths: %s", ", ".join(f"{x}s" for x in lengths) or "unknown")
+    lengths = length_clusters(mb, it)
+    log.info("   expected lengths: %s", ", ".join(f"{sec}s (x{n})" for sec, n in lengths) or "unknown")
     log.debug("   raw lengths: MusicBrainz %s, iTunes %s", sorted(mb), sorted(it))
     return lengths
 
@@ -234,14 +245,21 @@ def artist_names(artist: str) -> list:
 
 def score(c: dict, artist: str, title: str, expected) -> float:
     """Confidence 0..1 that candidate c is the studio audio of this song.
-    `expected` is a length in seconds, a list of plausible lengths, or None/empty if unknown."""
-    lengths = [expected] if isinstance(expected, (int, float)) else list(expected or [])
+    `expected`: a length in seconds, a list of lengths, a list of (length, support) pairs, or empty if unknown."""
+    if not expected:
+        items = []
+    elif isinstance(expected, (int, float)):
+        items = [(expected, 1)]
+    else:
+        items = [e if isinstance(e, tuple) else (e, 1) for e in expected]
     vtitle = norm(c.get("title") or "")
     chan = norm(c.get("channel") or c.get("uploader") or "")
     dur = c.get("duration")
-    if lengths and dur:
-        diff = min(abs(dur - e) for e in lengths)                   # closest known version
-        d = 1.0 if diff <= 3 else max(0.0, 1 - (diff - 3) / 17)   # 0 once 20s off
+    if items and dur:
+        top = max(n for _, n in items)
+        # closest known version, trusted in proportion to how many sources agree on that length
+        d = max((1.0 if abs(dur - e) <= 3 else max(0.0, 1 - (abs(dur - e) - 3) / 17)) * (0.5 + 0.5 * n / top)
+                for e, n in items)
     elif dur:
         d = 0.4 if 90 <= dur <= 600 else 0.0                        # expected length unknown: weak sanity check
     else:
@@ -264,10 +282,13 @@ def score(c: dict, artist: str, title: str, expected) -> float:
     else:
         src = 0.0
     pop = min(1.0, math.log10((c.get("view_count") or 0) + 1) / 8)  # ~100M views = 1.0
-    total = 0.45 * d + 0.25 * text + 0.15 * src + 0.15 * pop
+    audio = 1.0 if re.search(r"\baudio\b", vtitle) else 0.0
+    total = min(1.0, 0.45 * d + 0.25 * text + 0.15 * src + 0.15 * pop + 0.05 * audio)
     own = norm(title)
     if any(re.search(rf"\b{re.escape(w)}\b", vtitle) and not re.search(rf"\b{re.escape(w)}\b", own) for w in BAD_WORDS):
         total *= 0.5
+    if re.search(r"\b(official video|music video|official music video)\b", vtitle):
+        total *= 0.92                                               # videos often add intros/skits; prefer audio uploads
     return total
 
 
@@ -306,7 +327,7 @@ def tag_file(path: Path, artist: str, title: str) -> None:
 
 def download_audio(video_id: str, artist: str, title: str) -> Path:
     AUDIO_DIR.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=AUDIO_DIR) as tmp:
+    with tempfile.TemporaryDirectory(dir=AUDIO_DIR, prefix=".wp-tmp-") as tmp:
         opts = ydl_opts(
             format="bestaudio[ext=m4a]/bestaudio/best", outtmpl=f"{tmp}/%(id)s.%(ext)s",
             noplaylist=True, retries=5, throttledratelimit=THROTTLE_MIN_BPS, progress_hooks=[progress_hook()],
@@ -329,7 +350,7 @@ def download_audio(video_id: str, artist: str, title: str) -> Path:
 def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
     artist, title = row["artist"], row["title"]
     log.info("[%s] %s - %s", row["id"], artist, title)
-    known = [int(x) for x in (row["expected_durations"] or "").split(",") if x]
+    known = parse_lengths(row["expected_durations"] or "")
     try:
         # The length lookup and the YouTube search don't depend on each other, so run them side by side.
         with ThreadPoolExecutor(max_workers=2) as ex:
@@ -337,9 +358,11 @@ def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
             f_search = ex.submit(search_youtube, artist, title)
             known = known or f_len.result()
             candidates = f_search.result()
+        rejected = set(filter(None, (row["rejected_ids"] or "").split(",")))  # videos ruled out by --redo
+        candidates = [c for c in candidates if c["id"] not in rejected]
         if known and not args.dry_run:
             conn.execute("UPDATE songs SET expected_durations=?, expected_duration=? WHERE id=?",
-                         (",".join(map(str, known)), known[len(known) // 2], row["id"]))
+                         (format_lengths(known), max(known, key=lambda x: x[1])[0], row["id"]))
             conn.commit()
         ranked = sorted(((score(c, artist, title, known), c) for c in candidates), key=lambda x: x[0], reverse=True)
         for s, c in ranked[:3]:
@@ -372,6 +395,38 @@ def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
         return False
 
 
+def reset_song(conn: sqlite3.Connection, song_id: int) -> None:
+    """Throw away a song's audio and remember which video was wrong, so a different one is chosen."""
+    row = conn.execute("SELECT video_id, local_path, rejected_ids FROM songs WHERE id=?", (song_id,)).fetchone()
+    if not row:
+        sys.exit(f"No song with id {song_id}")
+    if row["local_path"]:
+        (AUDIO_DIR / row["local_path"]).unlink(missing_ok=True)
+    rejected = ",".join(x for x in (row["rejected_ids"], row["video_id"]) if x)
+    conn.execute(
+        "UPDATE songs SET status='pending', local_path=NULL, video_id=NULL, confidence=NULL, attempts=0, "
+        "last_attempt=NULL, last_error=NULL, downloaded_at=NULL, expected_durations=NULL, rejected_ids=? WHERE id=?",
+        (rejected or None, song_id))
+    conn.commit()
+
+
+def acquire_lock():
+    """Only one downloader at a time (a scheduled run must not overlap a manual one)."""
+    lock = open(DATA_DIR / "downloader.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("Another downloader run is already in progress.")
+    return lock
+
+
+def clean_stale_temp_dirs() -> None:
+    """Remove leftovers of a download that was killed mid-way."""
+    for d in AUDIO_DIR.glob(".wp-tmp-*") if AUDIO_DIR.exists() else []:
+        if d.is_dir() and time.time() - d.stat().st_mtime > 3600:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--limit", type=int, default=25, help="max songs per run (default 25)")
@@ -382,7 +437,10 @@ def main() -> int:
     ap.add_argument("--log-file", type=Path, default=DATA_DIR / "downloader.log", help="log file (default data/downloader.log)")
     ap.add_argument("--verbose", action="store_true", help="also show yt-dlp's debug output (useful when reporting problems)")
     ap.add_argument("--force-ipv4", action="store_true", help="use IPv4 only (try this if downloads time out)")
+    ap.add_argument("--redo", type=int, metavar="ID", help="delete this song's audio and download a different video for it (use when the wrong version was picked)")
     args = ap.parse_args()
+    if args.redo and args.dry_run:
+        ap.error("--redo cannot be combined with --dry-run")
     global VERBOSE, FORCE_IPV4
     VERBOSE, FORCE_IPV4 = args.verbose, args.force_ipv4
     setup_logging(args.log_file, args.verbose)
@@ -390,6 +448,11 @@ def main() -> int:
 
     conn = connect()
     if not args.dry_run:
+        lock = acquire_lock()  # noqa: F841 - held until the process exits
+        clean_stale_temp_dirs()
+        if args.redo:
+            reset_song(conn, args.redo)
+            args.song_id = args.redo
         if args.retry_failed:
             conn.execute("UPDATE songs SET status='pending', attempts=0, last_attempt=NULL WHERE status='failed'")
             conn.commit()

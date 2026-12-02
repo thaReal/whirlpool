@@ -42,13 +42,21 @@ Run from the same directory as the receiver, with the virtual environment active
     python downloader.py --dry-run          # search and score only; shows the top matches, changes nothing
     python downloader.py                    # download pending songs (up to 25 per run)
 
-Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`, `--log-file PATH`, `--verbose`, `--force-ipv4` (try it if downloads time out).
+Options: `--limit N`, `--song-id ID`, `--retry-failed`, `--min-confidence 0.6`, `--log-file PATH`, `--verbose`, `--force-ipv4` (try it if downloads time out),
+`--redo ID` (deletes that song's audio and downloads a *different* video for it; use it when the wrong version was picked).
 
 **Logs and troubleshooting:** every run is also written to `data/downloader.log` (rotated automatically), including yt-dlp's own warnings and errors.
 `--verbose` adds yt-dlp's full debug output; use it, and share the log file, when reporting a problem. A song's most recent failure reason is
 stored in the database: `sqlite3 data/whirlpool.db "select id, artist, title, status, attempts, last_error from songs"`.
 A failed song waits 6 hours before its next attempt; retry one immediately with `--song-id ID`.
 Slow or throttled downloads (under about 15 KB/s) are dropped and restarted on a fresh connection, and a single download is abandoned after 10 minutes and retried on a later run.
+Only one downloader runs at a time (`data/downloader.lock`).
+
+**Sharing a log:** verbose logs contain YouTube media URLs that include your public IP address. Make a redacted copy before sharing it:
+
+    sed -E 's/(ip=|ipbits=)[^& "]+/\1REDACTED/g' data/downloader.log > downloader-shared.log
+
+then share `downloader-shared.log`. The log has no API token and no other personal data besides the song titles.
 Audio goes to `data/audio/` (override with `WHIRLPOOL_AUDIO`) as tagged `.m4a` files.
 For each pending song it looks up the expected length (MusicBrainz and iTunes together, keeping every common length so alternate versions still match) while searching YouTube, and scores results on
 length match, title/channel match, source (YouTube "Topic" audio channels are preferred) and views. A song is accepted only above the
