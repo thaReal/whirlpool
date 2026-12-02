@@ -37,3 +37,19 @@ def test_download_watchdog_gives_up(monkeypatch):
     hook = downloader.progress_hook()
     with pytest.raises(RuntimeError):
         hook({"status": "downloading", "downloaded_bytes": 1, "total_bytes": 100})
+
+
+def test_collaboration_and_alternate_length_still_match():
+    c = cand("Kendrick Lamar - luther (Official Audio)", "Kendrick Lamar", 178, 187_693_153)
+    assert score(c, "Kendrick Lamar & SZA", "luther", [147, 177]) >= 0.8
+
+
+def test_plausible_lengths_drops_outliers_but_keeps_real_alternates():
+    assert downloader.plausible_lengths([147, 177, 178, 178, 179]) == [178]
+    assert downloader.plausible_lengths([147, 147, 177, 178]) == [147, 178]
+
+
+def test_artist_names_and_credit_stripping():
+    assert downloader.artist_names("Kendrick Lamar & SZA") == ["kendrick lamar", "sza"]
+    assert downloader.strip_credit("luther (with SZA)") == "luther"
+    assert downloader.strip_credit("Heads Will Roll (A-Trak Remix)") != "heads will roll"

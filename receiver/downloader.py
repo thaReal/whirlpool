@@ -19,6 +19,7 @@ import statistics
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -32,7 +33,7 @@ AUDIO_DIR = Path(os.environ.get("WHIRLPOOL_AUDIO", DATA_DIR / "audio"))
 MAX_ATTEMPTS = 3            # after this many failures a song is marked 'failed'
 RETRY_DELAY_S = 6 * 3600    # minimum wait between attempts for the same song
 MAX_DOWNLOAD_S = 600        # give up on a single download after this long (it is retried on a later run)
-THROTTLE_MIN_BPS = 50_000   # below this speed yt-dlp drops the connection and re-extracts (YouTube throttling)
+THROTTLE_MIN_BPS = 15_000   # below this speed yt-dlp drops the connection and re-extracts (YouTube throttling)
 # MusicBrainz asks clients to identify themselves with contact info; override with WHIRLPOOL_CONTACT
 USER_AGENT = "Whirlpool/0.1 ( " + os.environ.get("WHIRLPOOL_CONTACT", "https://github.com/thaReal/whirlpool") + " )"
 # Words that usually mean "not the studio version" (ignored if they are part of the song's own title)
@@ -40,7 +41,7 @@ BAD_WORDS = ("live", "cover", "remix", "karaoke", "instrumental", "slowed", "rev
              "nightcore", "8d", "tribute", "reaction", "acoustic", "mashup")
 
 NEW_COLUMNS = {
-    "expected_duration": "INTEGER", "video_id": "TEXT", "confidence": "REAL",
+    "expected_duration": "INTEGER", "expected_durations": "TEXT", "video_id": "TEXT", "confidence": "REAL",
     "attempts": "INTEGER NOT NULL DEFAULT 0", "last_attempt": "INTEGER",
     "last_error": "TEXT", "downloaded_at": "INTEGER",
 }
@@ -144,67 +145,120 @@ def _get(url: str, **params) -> dict:
         return r.json()
 
 
-def lookup_duration(artist: str, title: str):
-    """Expected length in seconds: MusicBrainz first, iTunes as fallback. None if unknown."""
+def strip_credit(s: str) -> str:
+    """'luther (with SZA)' -> 'luther' (featured-artist credits are not part of the title)."""
+    return norm(re.sub(r"\s*[\(\[](?:feat|ft|with|featuring)\b[^\)\]]*[\)\]]", "", s, flags=re.I))
+
+
+def plausible_lengths(values: list) -> list:
+    """Group lengths within 3s of each other; keep the common groups, drop one-off outliers."""
+    clusters, cur = [], []
+    for v in sorted(values):
+        if cur and v - cur[-1] > 3:
+            clusters.append(cur)
+            cur = []
+        cur.append(v)
+    if cur:
+        clusters.append(cur)
+    if not clusters:
+        return []
+    top = max(len(c) for c in clusters)
+    return [round(statistics.median(c)) for c in clusters if len(c) >= 0.4 * top]
+
+
+def _musicbrainz_lengths(artist: str, title: str) -> list:
     try:
-        time.sleep(1.1)  # MusicBrainz asks for at most 1 request/second
         q = f'recording:"{title.replace(chr(34), "")}" AND artist:"{artist.replace(chr(34), "")}"'
-        data = _get("https://musicbrainz.org/ws/2/recording/", query=q, fmt="json", limit=10)
-        lengths = [r["length"] / 1000 for r in data.get("recordings", []) if r.get("score", 0) >= 90 and r.get("length")]
-        if lengths:
-            log.info("   length from MusicBrainz")
-            return round(statistics.median(lengths))
+        data = _get("https://musicbrainz.org/ws/2/recording/", query=q, fmt="json", limit=25)
+        return [round(r["length"] / 1000) for r in data.get("recordings", []) if r.get("score", 0) >= 90 and r.get("length")]
     except (requests.RequestException, ValueError) as e:
         log.warning("MusicBrainz lookup failed: %s", e)
+        return []
+
+
+def _itunes_lengths(artist: str, title: str) -> list:
     try:
-        data = _get("https://itunes.apple.com/search", term=f"{artist} {title}", media="music", entity="song", limit=5)
-        lengths = [r["trackTimeMillis"] / 1000 for r in data.get("results", [])
-                   if r.get("trackTimeMillis") and norm(r.get("trackName", "")) == norm(title)]
-        if lengths:
-            log.info("   length from iTunes")
-            return round(statistics.median(lengths))
+        data = _get("https://itunes.apple.com/search", term=f"{artist} {title}", media="music", entity="song", limit=10)
+        a_tok = tokens(artist)
+        return [round(r["trackTimeMillis"] / 1000) for r in data.get("results", [])
+                if r.get("trackTimeMillis") and strip_credit(r.get("trackName", "")) == strip_credit(title)
+                and a_tok & tokens(r.get("artistName", ""))]
     except (requests.RequestException, ValueError) as e:
         log.warning("iTunes lookup failed: %s", e)
-    return None
+        return []
+
+
+def lookup_durations(artist: str, title: str) -> list:
+    """All plausible lengths (seconds) of this song from MusicBrainz and iTunes; [] if unknown.
+    A song can have several legitimate versions, so every common length is kept, not just one."""
+    with ThreadPoolExecutor(max_workers=2) as ex:
+        f_mb, f_it = ex.submit(_musicbrainz_lengths, artist, title), ex.submit(_itunes_lengths, artist, title)
+        mb, it = f_mb.result(), f_it.result()
+    lengths = sorted(set(plausible_lengths(mb) + it))
+    log.info("   expected lengths: %s", ", ".join(f"{x}s" for x in lengths) or "unknown")
+    log.debug("   raw lengths: MusicBrainz %s, iTunes %s", sorted(mb), sorted(it))
+    return lengths
 
 
 # ---------- search + scoring ----------
+def _search_one(query: str, per_query: int) -> list:
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts(extract_flat=True, skip_download=True)) as ydl:
+            info = ydl.extract_info(f"ytsearch{per_query}:{query}", download=False)
+        return [e for e in (info.get("entries") or []) if e and e.get("id")]
+    except yt_dlp.utils.DownloadError as e:
+        log.warning("search failed for %r: %s", query, e)
+        return []
+
+
 def search_youtube(artist: str, title: str, per_query: int = 8) -> list:
+    queries = (f"{artist} - {title}", f"{artist} {title} audio")
+    with ThreadPoolExecutor(max_workers=len(queries)) as ex:  # both searches at once
+        batches = list(ex.map(lambda q: _search_one(q, per_query), queries))
     seen, results = set(), []
-    opts = ydl_opts(extract_flat=True, skip_download=True)
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        for q in (f"{artist} - {title}", f"{artist} {title} audio"):
-            try:
-                info = ydl.extract_info(f"ytsearch{per_query}:{q}", download=False)
-            except yt_dlp.utils.DownloadError as e:
-                log.warning("search failed for %r: %s", q, e)
-                continue
-            for e in info.get("entries") or []:
-                if e and e.get("id") and e["id"] not in seen:
-                    seen.add(e["id"])
-                    results.append(e)
+    for batch in batches:
+        for e in batch:
+            if e["id"] not in seen:
+                seen.add(e["id"])
+                results.append(e)
     return results
 
 
+ARTIST_SPLIT = re.compile(r"\s*(?:&|,|\bfeat\.?|\bft\.?|\bfeaturing\b|\bwith\b|\band\b)\s*", re.I)
+
+
+def artist_names(artist: str) -> list:
+    """'Kendrick Lamar & SZA' -> ['kendrick lamar', 'sza']: each credited artist on its own."""
+    return [n for n in (norm(p) for p in ARTIST_SPLIT.split(artist)) if n]
+
+
 def score(c: dict, artist: str, title: str, expected) -> float:
-    """Confidence 0..1 that candidate c is the studio audio of this song."""
+    """Confidence 0..1 that candidate c is the studio audio of this song.
+    `expected` is a length in seconds, a list of plausible lengths, or None/empty if unknown."""
+    lengths = [expected] if isinstance(expected, (int, float)) else list(expected or [])
     vtitle = norm(c.get("title") or "")
     chan = norm(c.get("channel") or c.get("uploader") or "")
     dur = c.get("duration")
-    if expected and dur:
-        diff = abs(dur - expected)
+    if lengths and dur:
+        diff = min(abs(dur - e) for e in lengths)                   # closest known version
         d = 1.0 if diff <= 3 else max(0.0, 1 - (diff - 3) / 17)   # 0 once 20s off
     elif dur:
         d = 0.4 if 90 <= dur <= 600 else 0.0                        # expected length unknown: weak sanity check
     else:
         d = 0.0
     t_tok, a_tok = tokens(title), tokens(artist)
+    names = [set(n.split()) for n in artist_names(artist)] or [a_tok]
     vt, ct = tokens(vtitle), tokens(chan)
-    text = 0.6 * (len(t_tok & vt) / len(t_tok) if t_tok else 0) + 0.4 * (len(a_tok & (vt | ct)) / len(a_tok) if a_tok else 0)
+    a_all = len(a_tok & (vt | ct)) / len(a_tok) if a_tok else 0
+    a_best = max(len(n & (vt | ct)) / len(n) for n in names)        # collaborations: one credited artist is enough
+    t_hit = len(t_tok & vt) / len(t_tok) if t_tok else 0
+    text = 0.6 * t_hit + 0.4 * max(a_all, 0.85 * a_best)
     if chan.endswith("topic"):
         src = 1.0                                                   # YouTube's auto-generated audio-only artist channels
     elif "vevo" in chan or (a_tok and a_tok <= ct):
         src = 0.6
+    elif any(n <= ct for n in names):
+        src = 0.5
     elif "official audio" in vtitle:
         src = 0.4
     else:
@@ -274,13 +328,20 @@ def download_audio(video_id: str, artist: str, title: str) -> Path:
 # ---------- pipeline ----------
 def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
     artist, title = row["artist"], row["title"]
-    expected = row["expected_duration"]
     log.info("[%s] %s - %s", row["id"], artist, title)
+    known = [int(x) for x in (row["expected_durations"] or "").split(",") if x]
     try:
-        expected = expected or lookup_duration(artist, title)
-        log.info("   expected length: %s", f"{expected}s" if expected else "unknown")
-        ranked = sorted(((score(c, artist, title, expected), c) for c in search_youtube(artist, title)),
-                        key=lambda x: x[0], reverse=True)
+        # The length lookup and the YouTube search don't depend on each other, so run them side by side.
+        with ThreadPoolExecutor(max_workers=2) as ex:
+            f_len = None if known else ex.submit(lookup_durations, artist, title)
+            f_search = ex.submit(search_youtube, artist, title)
+            known = known or f_len.result()
+            candidates = f_search.result()
+        if known and not args.dry_run:
+            conn.execute("UPDATE songs SET expected_durations=?, expected_duration=? WHERE id=?",
+                         (",".join(map(str, known)), known[len(known) // 2], row["id"]))
+            conn.commit()
+        ranked = sorted(((score(c, artist, title, known), c) for c in candidates), key=lambda x: x[0], reverse=True)
         for s, c in ranked[:3]:
             log.info("   %s", describe(s, c))
         if not ranked or ranked[0][0] < args.min_confidence:
@@ -293,9 +354,8 @@ def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
         now = int(time.time())
         conn.execute(
             "UPDATE songs SET status='downloaded', local_path=?, video_id=?, confidence=?, "
-            "expected_duration=COALESCE(?, expected_duration), attempts=attempts+1, last_attempt=?, "
-            "last_error=NULL, downloaded_at=? WHERE id=?",
-            (str(path.relative_to(AUDIO_DIR)), best["id"], best_score, expected, now, now, row["id"]))
+            "attempts=attempts+1, last_attempt=?, last_error=NULL, downloaded_at=? WHERE id=?",
+            (str(path.relative_to(AUDIO_DIR)), best["id"], best_score, now, now, row["id"]))
         conn.commit()
         log.info("   saved %s", path.name)
         return True
@@ -306,9 +366,8 @@ def process(conn: sqlite3.Connection, row: sqlite3.Row, args) -> bool:
         if not args.dry_run:
             attempts = row["attempts"] + 1
             conn.execute(
-                "UPDATE songs SET status=?, attempts=?, last_attempt=?, last_error=?, "
-                "expected_duration=COALESCE(?, expected_duration) WHERE id=?",
-                ("failed" if attempts >= MAX_ATTEMPTS else "pending", attempts, int(time.time()), reason[:300], expected, row["id"]))
+                "UPDATE songs SET status=?, attempts=?, last_attempt=?, last_error=? WHERE id=?",
+                ("failed" if attempts >= MAX_ATTEMPTS else "pending", attempts, int(time.time()), reason[:300], row["id"]))
             conn.commit()
         return False
 
