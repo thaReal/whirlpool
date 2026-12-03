@@ -2,13 +2,13 @@
 
 Offline music library built from the songs your Pixel identifies with Now Playing.
 
-**Pipeline:** Android app captures songs -> `receiver.py` stores them in SQLite -> `downloader.py` finds the audio on YouTube and saves it locally.
-Still to come: scheduling, cloud sync, web dashboard.
+**Pipeline:** Android app captures songs -> the server stores them in SQLite -> `downloader.py` (run on a schedule) finds the audio on YouTube and saves it locally.
+Still to come: cloud sync.
 
 ## Layout
-    receiver/   Python: receiver.py (API + database), downloader.py, tests
+    server/     Python: server.py (scheduler + dashboard), receiver.py (phone API), downloader.py, tests
     android/    Kotlin capture app source (see below)
-    receiver/data/   created at runtime (database, API token, audio); git-ignored
+    server/data/   created at runtime (database, API token, audio); git-ignored
 
 ## Prerequisites (Ubuntu)
     sudo apt install python3-venv ffmpeg curl
@@ -17,12 +17,12 @@ Still to come: scheduling, cloud sync, web dashboard.
 yt-dlp needs an external JavaScript runtime (Deno is the default it looks for) for reliable YouTube support, and ffmpeg to extract audio.
 Keep yt-dlp current, since YouTube changes often: `pip install -U "yt-dlp[default]"`.
 
-## Receiver (Python 3.10+)
-    cd receiver
+## Server (Python 3.10+)
+    cd server
     python3 -m venv .venv
     source .venv/bin/activate
     pip install -r requirements.txt
-    python receiver.py
+    python server.py
 
 First run creates `data/whirlpool.db` and `data/token.txt` (the API token) in the directory you start it from.
 Listens on `0.0.0.0:8787` (override with `WHIRLPOOL_HOST`, `WHIRLPOOL_PORT`, `WHIRLPOOL_DATA`).
@@ -35,6 +35,14 @@ Quick test (run from the same directory as the server):
 This adds a fake song to the database. Delete it afterwards, otherwise the downloader will try (and fail) to find it:
 
     sqlite3 data/whirlpool.db "DELETE FROM songs WHERE artist='Tester' AND title='Test';"
+
+### Dashboard and scheduler
+`python server.py` also runs the scheduler and the web dashboard at `http://<server-ip>:8787/` (same port as the phone API).
+On first run a random dashboard password is printed once; change it on the Admin page or with `python server.py --set-password`.
+Pages: **Status** (uptime, schedule, last run, song counts, error alerts), **Songs** (search/filter, retry or redo a song),
+**Runs & log**, **Admin** (schedule, run now, re-queue failed songs, password). The schedule (default: every 60 minutes, 25 songs per run) is saved in the database.
+Scheduled and manual runs start `downloader.py` as a separate process, so a crashed download cannot take the dashboard down.
+The dashboard is plain HTTP; use it on a trusted network only. The built-in Flask server is fine for home use.
 
 ## Downloader
 Run from the same directory as the receiver, with the virtual environment active:
@@ -61,7 +69,7 @@ Audio goes to `data/audio/` (override with `WHIRLPOOL_AUDIO`) as tagged `.m4a` f
 For each pending song it looks up the expected length (MusicBrainz and iTunes together, keeping every common length so alternate versions still match) while searching YouTube, and scores results on
 length match, title/channel match, source (YouTube "Topic" audio channels are preferred) and views. A song is accepted only above the
 confidence threshold; otherwise it stays pending and is retried (after 6 hours, up to 3 attempts), then marked `failed` with the reason in `last_error`.
-Tests: `pip install pytest && python -m pytest receiver`.
+Tests: `pip install pytest && python -m pytest server`.
 
 ## Android app (Kotlin)
 1. Android Studio -> New Project -> Empty Views Activity, package `com.whirlpool.capture`, min SDK 26.

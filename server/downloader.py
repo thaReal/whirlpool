@@ -122,6 +122,11 @@ def connect() -> sqlite3.Connection:
     for col, decl in NEW_COLUMNS.items():
         if col not in have:
             conn.execute(f"ALTER TABLE songs ADD COLUMN {col} {decl}")
+    conn.executescript("""
+        CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, trigger TEXT, started_at INTEGER, finished_at INTEGER,
+            status TEXT, pid INTEGER, ok INTEGER DEFAULT 0, failed INTEGER DEFAULT 0, current_song TEXT);
+        CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+    """)
     conn.commit()
     return conn
 
@@ -425,6 +430,13 @@ def reset_song(conn: sqlite3.Connection, song_id: int) -> None:
     conn.commit()
 
 
+def start_run(conn: sqlite3.Connection, trigger: str) -> int:
+    cur = conn.execute("INSERT INTO runs (trigger, started_at, status, pid) VALUES (?, ?, 'running', ?)",
+                       (trigger, int(time.time()), os.getpid()))
+    conn.commit()
+    return cur.lastrowid
+
+
 def acquire_lock():
     """Only one downloader at a time (a scheduled run must not overlap a manual one)."""
     lock = open(DATA_DIR / "downloader.lock", "w")
@@ -453,6 +465,7 @@ def main() -> int:
     ap.add_argument("--verbose", action="store_true", help="also show yt-dlp's debug output (useful when reporting problems)")
     ap.add_argument("--force-ipv4", action="store_true", help="use IPv4 only (try this if downloads time out)")
     ap.add_argument("--redo", type=int, metavar="ID", help="delete this song's audio and download a different video for it (use when the wrong version was picked)")
+    ap.add_argument("--trigger", default="manual", help=argparse.SUPPRESS)  # set by the server: scheduled/manual
     args = ap.parse_args()
     if args.redo and args.dry_run:
         ap.error("--redo cannot be combined with --dry-run")
@@ -481,10 +494,23 @@ def main() -> int:
     log.info("%d song(s) to process", len(rows))
     run_started = time.monotonic()
     results = []
-    for i, row in enumerate(rows):
-        results.append(process(conn, row, args))
-        if i < len(rows) - 1:
-            time.sleep(2)  # be polite to the services we query
+    run_id = None if args.dry_run else start_run(conn, args.trigger)  # shown on the dashboard
+    try:
+        for i, row in enumerate(rows):
+            if run_id:
+                conn.execute("UPDATE runs SET current_song=? WHERE id=?", (f"{row['artist']} - {row['title']}", run_id))
+                conn.commit()
+            results.append(process(conn, row, args))
+            if run_id:
+                conn.execute("UPDATE runs SET ok=?, failed=? WHERE id=?", (sum(results), len(results) - sum(results), run_id))
+                conn.commit()
+            if i < len(rows) - 1:
+                time.sleep(2)  # be polite to the services we query
+    finally:
+        if run_id:
+            conn.execute("UPDATE runs SET status=?, finished_at=?, current_song=NULL WHERE id=?",
+                         ("finished" if len(results) == len(rows) else "crashed", int(time.time()), run_id))
+            conn.commit()
     log.info("done: %d ok, %d failed in %s", sum(results), len(results) - sum(results), fmt_duration(time.monotonic() - run_started))
     return 0 if all(results) else 1
 
