@@ -335,7 +335,7 @@ def download_audio(video_id: str, artist: str, title: str) -> Path:
     with tempfile.TemporaryDirectory(dir=AUDIO_DIR, prefix=".wp-tmp-") as tmp:
         opts = ydl_opts(
             format="bestaudio[ext=m4a]/bestaudio/best", outtmpl=f"{tmp}/%(id)s.%(ext)s",
-            noplaylist=True, retries=5, throttledratelimit=THROTTLE_MIN_BPS, progress_hooks=[progress_hook()],
+            noplaylist=True, retries=10, throttledratelimit=THROTTLE_MIN_BPS, progress_hooks=[progress_hook()],
             postprocessors=[{"key": "FFmpegExtractAudio", "preferredcodec": "m4a"}],
         )
         with yt_dlp.YoutubeDL(opts) as ydl:
