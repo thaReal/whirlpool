@@ -64,3 +64,17 @@ def test_phone_api_songs_show_in_dashboard_and_retry_failed_works(client):
     post(client, "/admin/retry-failed")
     assert c.execute("SELECT status FROM songs").fetchone()[0] == "pending"
     c.close()
+
+
+def test_human_size():
+    assert server.human_size(512) == "512 B"
+    assert server.human_size(1536) == "1.5 KB"
+    assert server.human_size(3 * 1024**3) == "3.0 GB"
+
+
+def test_status_page_shows_library_size_and_path(client):
+    downloader.AUDIO_DIR.mkdir(parents=True, exist_ok=True)
+    (downloader.AUDIO_DIR / "a.m4a").write_bytes(b"x" * 2048)
+    login(client)
+    html = client.get("/").data.decode()
+    assert "2.0 KB" in html and str(downloader.AUDIO_DIR.resolve()) in html

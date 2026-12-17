@@ -22,7 +22,7 @@ from jinja2 import DictLoader
 from werkzeug.security import check_password_hash, generate_password_hash
 
 import receiver
-from downloader import DATA_DIR, DB_PATH, connect as init_db, fmt_duration
+from downloader import AUDIO_DIR, DATA_DIR, DB_PATH, connect as init_db, fmt_duration
 from templates import TEMPLATES
 
 HERE = Path(__file__).resolve().parent
@@ -111,6 +111,27 @@ def apply_schedule() -> None:
                           next_run_time=datetime.now() + timedelta(minutes=1))
 
 
+# ---------- library size ----------
+def human_size(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024:
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def library_size() -> dict:
+    """Total size of the downloaded audio. Only finished files directly in the audio folder count
+    (in-progress downloads live in hidden temp folders)."""
+    total = files = 0
+    if AUDIO_DIR.exists():
+        for f in AUDIO_DIR.iterdir():
+            if f.is_file() and f.suffix == ".m4a":
+                total += f.stat().st_size
+                files += 1
+    return {"bytes": total, "files": files, "path": str(AUDIO_DIR.resolve())}
+
+
 # ---------- the web app ----------
 def create_app():
     app = receiver.create_app()  # the phone API (/api/...), token protected
@@ -125,6 +146,7 @@ def create_app():
     app.jinja_env.loader = DictLoader(TEMPLATES)
     app.jinja_env.filters["ts"] = lambda t: time.strftime("%Y-%m-%d %H:%M", time.localtime(t)) if t else "-"
     app.jinja_env.filters["dur"] = fmt_duration
+    app.jinja_env.filters["size"] = human_size
 
     def render(name, **ctx):
         session.setdefault("csrf", secrets.token_hex(16))
@@ -186,7 +208,7 @@ def create_app():
                              "WHERE last_error IS NOT NULL AND status != 'downloaded' ORDER BY last_attempt DESC LIMIT 10").fetchall()
         c.close()
         job = scheduler.get_job(JOB_ID)
-        return render("status.html", refresh=30, stats=stats, active=active, last=last, problems=problems,
+        return render("status.html", refresh=30, lib=library_size(), stats=stats, active=active, last=last, problems=problems,
                       uptime=time.time() - STARTED, settings=get_settings(), next_run=getattr(job, "next_run_time", None))
 
     @app.get("/songs")

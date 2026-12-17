@@ -8,7 +8,7 @@ nav a{color:#fff;text-decoration:none}nav form{margin:0 0 0 auto}main{max-width:
 .alert{background:#fff0f0;border:1px solid #e5a0a0}.msg{background:#e8f3ff;padding:8px 12px;border-radius:6px}
 table{width:100%;border-collapse:collapse;background:#fff}td,th{padding:6px 8px;border-bottom:1px solid #eee;text-align:left;vertical-align:top;font-size:14px}
 form.inline{display:inline;margin:0}button,input,select{font:inherit;padding:5px 9px}pre{background:#111;color:#ddd;padding:10px;overflow:auto;max-height:420px;font-size:12px}
-.bad{color:#b00020}.ok{color:#1a7f37}</style></head><body>
+.bad{color:#b00020}.ok{color:#1a7f37}.muted{color:#6e6e73;font-size:13px;word-break:break-all}.big{font-size:2em;font-weight:600;margin:.1em 0}</style></head><body>
 <nav><b style="color:#fff">Whirlpool</b>{% if session.user %}<a href="/">Status</a><a href="/songs">Songs</a><a href="/runs">Runs &amp; log</a><a href="/admin">Admin</a>
 <form method="post" action="/logout"><input type="hidden" name="csrf" value="{{ csrf }}"><button>Log out</button></form>{% endif %}</nav>
 <main>{% for m in get_flashed_messages() %}<p class="msg">{{ m }}</p>{% endfor %}{% block body %}{% endblock %}</main></body></html>""",
@@ -21,6 +21,7 @@ form.inline{display:inline;margin:0}button,input,select{font:inherit;padding:5px
 {% if stats.failed %} {{ stats.failed }} song(s) failed for good.{% endif %}{% if last and last.status == 'crashed' %} The last run crashed.{% endif %}
 {% if problems %}<table>{% for p in problems %}<tr><td>#{{ p.id }} {{ p.artist }} - {{ p.title }}</td><td>{{ p.status }}, {{ p.attempts }} attempt(s)</td><td class="bad">{{ p.last_error }}</td></tr>{% endfor %}</table>{% endif %}</div>{% endif %}
 <div class="grid">
+<div class="card"><h3>Audio library size</h3><p class="big">{{ lib.bytes|size }}</p><p>{{ lib.files }} files</p><p class="muted">{{ lib.path }}</p></div>
 <div class="card"><h3>Library</h3><p><b>{{ stats.total }}</b> songs: {{ stats.downloaded }} downloaded, {{ stats.pending }} pending, {{ stats.failed }} failed</p><p>Added: {{ stats.day }} in 24 h, {{ stats.week }} in 7 days</p></div>
 <div class="card"><h3>Server</h3><p>Uptime: {{ uptime|dur }}</p></div>
 <div class="card"><h3>Schedule</h3>{% if settings.enabled == '1' %}<p class="ok">On: every {{ settings.interval_min }} min, up to {{ settings.limit }} songs</p>
